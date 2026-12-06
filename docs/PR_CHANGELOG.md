@@ -1,5 +1,11 @@
 # IntelBoard — PR changelog
 
+## PR #73 — Lab-first и архитектурный аудит (2026-12-06)
+
+- Владелец подтвердил целевую роль Lab как backend/Host и IntelBoard как frontend. Исследование Lab первично; общий движок и крупная очистка отложены до его готовности.
+- Добавлен [реестр R-001–R-017](LAB_FIRST_AUDIT_ROADMAP.md), обновлены AGENTS и самостоятельный handoff. Только документация; код, corpus, production без изменений. CI данного PR не подтвержден на момент записи; проверить exact HEAD.
+
+
 ## PR #72 — read-only mass constraints (27.10.2026)
 
 - Исправлено несоответствие полей ёмкости из каталога в Intel и Combat: fuel / fueltank / fuelcapacity.
