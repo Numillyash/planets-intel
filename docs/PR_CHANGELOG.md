@@ -1,5 +1,12 @@
 # IntelBoard — PR changelog
 
+## PR #74 — Windows watchdog / IP Helper recovery (15.12.2026)
+
+- Production transport отказал при stopped IP Helper; запуск службы восстановил локальный ZeroTier HTTP proxy. CentOS acceptance ожидается.
+- Исправлены порядок восстановления, Windows PowerShell 5.1 native stderr/exit handling, HTTP status gate и terminal logging. Добавлен Windows regression test в CI; результат exact HEAD еще не подтвержден.
+- [Incident and acceptance](handoff/2026-12-15-watchdog-ip-helper-recovery.md). Не требуется Docker redeploy; установленный Windows watchdog надо обновить отдельно.
+
+
 ## PR #72 — read-only mass constraints (27.10.2026)
 
 - Исправлено несоответствие полей ёмкости из каталога в Intel и Combat: fuel / fueltank / fuelcapacity.
