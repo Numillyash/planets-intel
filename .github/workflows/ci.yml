@@ -104,6 +104,10 @@ jobs:
           }
           if ($failed) { exit 1 }
 
+      - name: Run watchdog regressions on Windows PowerShell 5.1
+        shell: powershell
+        run: ./scripts/maintenance/test-windows-proxy-watchdog.ps1
+
   production-image:
     name: Production image
     runs-on: ubuntu-latest

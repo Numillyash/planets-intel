@@ -89,17 +89,47 @@ function Get-ZeroTierListenAddress {
     Fail "zerotier_address_missing" ("No unique active ZeroTier IPv4 address found; expected prefix {0}" -f $PreferredNetworkPrefix) 21
 }
 
+# Windows PowerShell 5.1 turns native stderr into ErrorRecord objects.
+# A probe's nonzero exit is a normal failure result, not a terminating error.
+# Keep the preference local; PowerShell cmdlet failures remain strict elsewhere.
+function Invoke-NativeExitCode {
+    param([string]$Executable, [string[]]$Arguments)
+    $ErrorActionPreference = "Continue"
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $Executable @Arguments 2>&1 | Out-Null
+    return [int]$LASTEXITCODE
+}
+
+function Ensure-IpHelperRunning {
+    try {
+        $service = Get-Service -Name iphlpsvc -ErrorAction Stop
+        if ($service.Status -ne "Running") {
+            Log "ip_helper_not_running; starting before WSL upstream probe"
+            Start-Service -Name iphlpsvc -ErrorAction Stop
+            $service = Get-Service -Name iphlpsvc -ErrorAction Stop
+            $service.WaitForStatus("Running", [TimeSpan]::FromSeconds(10))
+            Log "ip_helper_started=true"
+        }
+        return $true
+    } catch {
+        Log ("ip_helper_start_error={0}" -f $_.Exception.GetType().Name)
+        return $false
+    }
+}
+
 function Invoke-WslProxyTest {
-    $command = 'set +e; curl -sS --connect-timeout 6 --max-time 15 --proxy http://127.0.0.1:{0} "{1}" -o /dev/null; exit $?' -f $Port, $ApiTestUrl
-    & wsl.exe -u root -e bash -lc $command *> $null
-    return ($LASTEXITCODE -eq 0)
+    $command = 'set +e; curl -fsS --connect-timeout 6 --max-time 15 --proxy http://127.0.0.1:{0} "{1}" -o /dev/null; exit $?' -f $Port, $ApiTestUrl
+    $rc = Invoke-NativeExitCode -Executable "wsl.exe" -Arguments @("-u", "root", "-e", "bash", "-lc", $command)
+    Log ("wsl_proxy_probe_rc={0}" -f $rc)
+    return ($rc -eq 0)
 }
 
 function Restart-WslTinyproxy {
     Log "tinyproxy local probe failed; restarting WSL tinyproxy"
     $command = "if command -v systemctl >/dev/null 2>&1; then systemctl restart tinyproxy; else service tinyproxy restart; fi"
-    & wsl.exe -u root -e bash -lc $command *> $null
-    if ($LASTEXITCODE -ne 0) { return $false }
+    $rc = Invoke-NativeExitCode -Executable "wsl.exe" -Arguments @("-u", "root", "-e", "bash", "-lc", $command)
+    Log ("tinyproxy_restart_rc={0}" -f $rc)
+    if ($rc -ne 0) { return $false }
     Start-Sleep -Seconds 2
     return (Invoke-WslProxyTest)
 }
@@ -115,9 +145,10 @@ function Test-BridgeTcp([string]$ListenAddress) {
 
 function Test-BridgeHttp([string]$ListenAddress) {
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if (-not $curl) { return $true }
-    & $curl.Source -sS --connect-timeout 6 --max-time 15 --proxy ("http://{0}:{1}" -f $ListenAddress, $Port) $ApiTestUrl -o NUL
-    return ($LASTEXITCODE -eq 0)
+    if (-not $curl) { Log "curl_unavailable"; return $false }
+    $rc = Invoke-NativeExitCode -Executable $curl.Source -Arguments @("-fsS", "--connect-timeout", "6", "--max-time", "15", "--proxy", ("http://{0}:{1}" -f $ListenAddress, $Port), $ApiTestUrl, "-o", "NUL")
+    Log ("bridge_http_probe_rc={0}" -f $rc)
+    return ($rc -eq 0)
 }
 
 function Backup-BridgeState {
@@ -132,9 +163,10 @@ function Backup-BridgeState {
 function Repair-Bridge([string]$ListenAddress) {
     Backup-BridgeState
     Log ("repairing Windows bridge listen={0}:{1}" -f $ListenAddress, $Port)
-    netsh interface portproxy delete v4tov4 listenaddress=$ListenAddress listenport=$Port *> $null
-    netsh interface portproxy add v4tov4 listenaddress=$ListenAddress listenport=$Port connectaddress=127.0.0.1 connectport=$Port *> $null
-    if ($LASTEXITCODE -ne 0) { return $false }
+    $deleteRc = Invoke-NativeExitCode -Executable "netsh.exe" -Arguments @("interface", "portproxy", "delete", "v4tov4", "listenaddress=$ListenAddress", "listenport=$Port")
+    Log ("portproxy_delete_rc={0}" -f $deleteRc)
+    $addRc = Invoke-NativeExitCode -Executable "netsh.exe" -Arguments @("interface", "portproxy", "add", "v4tov4", "listenaddress=$ListenAddress", "listenport=$Port", "connectaddress=127.0.0.1", "connectport=$Port")
+    if ($addRc -ne 0) { Log ("portproxy_add_rc={0}" -f $addRc); return $false }
     $firewallName = "Planets Intel ZeroTier Proxy $Port"
     Get-NetFirewallRule -DisplayName $firewallName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     New-NetFirewallRule -DisplayName $firewallName -Direction Inbound -Action Allow -Protocol TCP -LocalAddress $ListenAddress -LocalPort $Port -Profile Any | Out-Null
@@ -149,6 +181,11 @@ function Run-WatchdogOnce {
     if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Fail "wsl_unavailable" "wsl.exe is unavailable." 3 }
     $listenAddress = Get-ZeroTierListenAddress
     Log ("check listen_address={0} port={1}" -f $listenAddress, $Port)
+    # Both the incoming bridge and the WSL-to-Windows SOCKS forward depend
+    # on IP Helper. Restore existing listeners before probing Tinyproxy.
+    if (-not (Ensure-IpHelperRunning)) {
+        Fail "ip_helper_start_failed" "IP Helper is unavailable; check its service startup configuration." 7
+    }
     if (-not (Invoke-WslProxyTest)) {
         if (-not (Restart-WslTinyproxy)) { Fail "wsl_proxy_repair_failed" "Tinyproxy is still unusable after restart." 4 }
         Log "tinyproxy_repaired=true"
@@ -156,12 +193,11 @@ function Run-WatchdogOnce {
     $tcpOk = Test-BridgeTcp $listenAddress
     $httpOk = $false
     if ($tcpOk) { $httpOk = Test-BridgeHttp $listenAddress }
-    if ($tcpOk -and $httpOk) { Log "DIAGNOSIS=windows_proxy_bridge_healthy"; exit 0 }
+    if ($tcpOk -and $httpOk) { Log "DIAGNOSIS=windows_proxy_bridge_healthy"; return }
     Log ("bridge unhealthy tcp={0} http={1}; attempting repair" -f $tcpOk, $httpOk)
     if (-not (Repair-Bridge $listenAddress)) { Fail "windows_bridge_repair_failed" "Portproxy listener did not recover." 5 }
     if (-not (Test-BridgeHttp $listenAddress)) { Fail "windows_bridge_http_still_failed" "TCP bridge recovered but HTTP proxy traversal still fails." 6 }
     Log "DIAGNOSIS=windows_proxy_bridge_repaired"
-    exit 0
 }
 
 function Install-Watchdog {
@@ -245,5 +281,13 @@ function Uninstall-Watchdog {
 }
 
 if ($Uninstall) { Uninstall-Watchdog }
-if ($RunOnce) { Run-WatchdogOnce }
+if ($RunOnce) {
+    try {
+        Run-WatchdogOnce
+        exit 0
+    } catch {
+        # Record a terminal status even on unexpected cmdlet failures.
+        Fail "watchdog_unexpected_error" ("type={0} error_id={1}" -f $_.Exception.GetType().Name, $_.FullyQualifiedErrorId) 8
+    }
+}
 Install-Watchdog
